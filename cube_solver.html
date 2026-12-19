@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>3x3 큐브 카메라 솔버</title>
+<script src="https://cdn.jsdelivr.net/npm/cubejs@1.3.2/lib/cube.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cubejs@1.3.2/lib/solve.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-tap-highlight-color: transparent; }
+  body { background: #000; color: #fff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; height: 100dvh; display: flex; flex-direction: column; }
+
+  #camera-wrap { position: relative; flex: 1; width: 100%; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  canvas#sampler { display: none; }
+
+  #top-bar { position: absolute; top: 0; left: 0; right: 0; padding: 18px 16px 24px; background: linear-gradient(to bottom, rgba(0,0,0,0.88), transparent); z-index: 10; text-align: center; pointer-events: none; }
+  #step-title { font-size: 1.2rem; font-weight: 800; color: #ffeb3b; text-shadow: 0 2px 6px rgba(0,0,0,0.9); }
+  #step-sub { font-size: 0.9rem; color: #eee; margin-top: 6px; text-shadow: 0 1px 4px rgba(0,0,0,0.9); }
+
+  #grid-box { position: relative; width: min(74vw, 300px); height: min(74vw, 300px); display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr); gap: 6px; z-index: 5; }
+  .cell { border: 3px solid rgba(255,255,255,0.75); border-radius: 12px; display: flex; align-items: center; justify-content: center; transition: transform 0.1s; }
+  .cell.editable { cursor: pointer; background: rgba(0,0,0,0.28); }
+  .cell.editable:active { transform: scale(0.92); }
+  .cell-dot { width: 24px; height: 24px; border-radius: 50%; border: 2px solid rgba(0,0,0,0.85); box-shadow: 0 0 6px rgba(0,0,0,0.7); }
+  .cell.center-fixed { border-width: 4px; }
+
+  #arrow-overlay { position: absolute; inset: -28px; width: calc(100% + 56px); height: calc(100% + 56px); pointer-events: none; z-index: 8; display: none; }
+  .arrow-glow { filter: drop-shadow(0 0 8px rgba(0,0,0,0.95)); }
+
+  #bottom-bar { background: rgba(16,16,20,0.94); padding: 14px 16px 26px; z-index: 10; display: flex; flex-direction: column; gap: 12px; border-top: 1px solid #2c2c34; }
+  .btn-row { display: flex; gap: 10px; }
+  button { flex: 1; padding: 15px 12px; border: none; border-radius: 12px; font-size: 1rem; font-weight: 700; cursor: pointer; }
+  button:active { opacity: 0.8; }
+  .btn-primary { background: #2979ff; color: #fff; }
+  .btn-success { background: #00c853; color: #fff; }
+  .btn-warn { background: #ff9100; color: #fff; }
+  .btn-dark { background: #333640; color: #fff; }
+  button:disabled { opacity: 0.38; }
+
+  #progress-dots { display: flex; justify-content: center; gap: 10px; }
+  .p-dot { width: 10px; height: 10px; border-radius: 50%; background: #444; transition: all 0.2s; }
+  .p-dot.done { background: #00c853; }
+  .p-dot.active { background: #ffeb3b; transform: scale(1.3); }
+</style>
+</head>
+<body>
+
+<div id="camera-wrap">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="sampler"></canvas>
+
+  <div id="top-bar">
+    <div id="step-title">카메라 준비 중...</div>
+    <div id="step-sub">잠시만 기다려주세요</div>
+  </div>
+
+  <div id="grid-box">
+    <svg id="arrow-overlay" viewBox="0 0 300 300"></svg>
+  </div>
+</div>
+
+<div id="bottom-bar">
+  <div id="progress-dots"></div>
+  <div id="controls" class="btn-row"></div>
+</div>
+
+<script>
+const FACES = [
+  { key: 'U', name: '윗면 (흰색 중앙)', guide: '초록이 앞을 보게 잡고 윗면을 비추세요', hex: '#FFFFFF', rgb: [240, 240, 240] },
+  { key: 'R', name: '오른쪽 면 (빨강 중앙)', guide: '흰색이 위로 오게 잡고 오른쪽 면을 비추세요', hex: '#E53935', rgb: [205, 40, 40] },
+  { key: 'F', name: '앞면 (초록 중앙)', guide: '흰색이 위로 오게 잡고 앞면(초록)을 비추세요', hex: '#43A047', rgb: [40, 165, 65] },
+  { key: 'D', name: '아랫면 (노랑 중앙)', guide: '초록이 위로 오게 눕혀서 아랫면(노랑)을 비추세요', hex: '#FDD835', rgb: [235, 215, 45] },
+  { key: 'L', name: '왼쪽 면 (주황 중앙)', guide: '흰색이 위로 오게 잡고 왼쪽 면(주황)을 비추세요', hex: '#FB8C00', rgb: [235, 115, 30] },
+  { key: 'B', name: '뒷면 (파랑 중앙)', guide: '흰색이 위로 오게 잡고 뒷면(파랑)을 비추세요', hex: '#1E88E5', rgb: [30, 100, 215] }
+];
+const FACE_KEYS = FACES.map(f => f.key);
+const FACE_MAP = Object.fromEntries(FACES.map(f => [f.key, f]));
+
+let mode = 'SCAN'; // SCAN | EDIT | SOLVE
+let faceIdx = 0;
+let rawSamples = {};
+let scannedColors = {};
+let editBuffer = [];
+let solutionMoves = [];
+let moveIdx = 0;
+let solverReady = false;
+
+const video = document.getElementById('video');
+const sampler = document.getElementById('sampler');
+const ctx = sampler.getContext('2d', { willReadFrequently: true });
+const gridBox = document.getElementById('grid-box');
+const arrowSvg = document.getElementById('arrow-overlay');
+const stepTitle = document.getElementById('step-title');
+const stepSub = document.getElementById('step-sub');
+const controls = document.getElementById('controls');
+const dotsEl = document.getElementById('progress-dots');
+
+// 9칸 생성
+const cells = [];
+for (let i = 0; i < 9; i++) {
+  const div = document.createElement('div');
+  div.className = 'cell' + (i === 4 ? ' center-fixed' : '');
+  div.innerHTML = '<div class="cell-dot"></div>';
+  div.addEventListener('click', () => {
+    if (mode !== 'EDIT' || i === 4) return;
+    const cur = editBuffer[i];
+    editBuffer[i] = FACE_KEYS[(FACE_KEYS.indexOf(cur) + 1) % 6];
+    renderEditGrid();
+  });
+  gridBox.appendChild(div);
+  cells.push(div);
+}
+
+FACES.forEach(() => {
+  const d = document.createElement('div');
+  d.className = 'p-dot';
+  dotsEl.appendChild(d);
+});
+
+// 솔버 초기화
+setTimeout(() => {
+  if (typeof Cube !== 'undefined') {
+    Cube.initSolver();
+    solverReady = true;
+  }
+}, 250);
+
+// RGB -> CIE Lab 변환 (조명 변화에 강한 색상 비교)
+function rgbToLab(rgb) {
+  let [r, g, b] = rgb.map(v => {
+    v /= 255;
+    return v > 0.04045 ? Math.pow((v + 0.055) / 1.055, 2.4) : v / 12.92;
+  });
+  let x = (r * 0.4124 + g * 0.3576 + b * 0.1805) / 0.95047;
+  let y = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 1.00000;
+  let z = (r * 0.0193 + g * 0.1192 + b * 0.9505) / 1.08883;
+  const f = t => t > 0.008856 ? Math.cbrt(t) : (7.787 * t) + (16 / 116);
+  x = f(x); y = f(y); z = f(z);
+  return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+}
+
+function classifyRGB(rgb, refLabMap) {
+  const lab = rgbToLab(rgb);
+  let bestKey = 'U';
+  let minDist = Infinity;
+  for (const key of FACE_KEYS) {
+    const ref = refLabMap[key];
+    const dL = lab[0] - ref[0];
+    const da = lab[1] - ref[1];
+    const db = lab[2] - ref[2];
+    const dist = dL * dL * 0.7 + da * da + db * db;
+    if (dist < minDist) {
+      minDist = dist;
+      bestKey = key;
+    }
+  }
+  return bestKey;
+}
+
+function getCenterRefLabs() {
+  const refs = {};
+  for (const f of FACES) {
+    const rgb = rawSamples[f.key] ? rawSamples[f.key][4] : f.rgb;
+    refs[f.key] = rgbToLab(rgb);
+  }
+  return refs;
+}
+
+// object-fit: cover 보정이 반영된 정확한 픽셀 추출
+function sampleCurrentGrid() {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  sampler.width = video.videoWidth;
+  sampler.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0);
+
+  const vRect = video.getBoundingClientRect();
+  const videoRatio = video.videoWidth / video.videoHeight;
+  const elemRatio = vRect.width / vRect.height;
+  let renderW, renderH, offsetX, offsetY;
+
+  if (videoRatio > elemRatio) {
+    renderH = vRect.height;
+    renderW = vRect.height * videoRatio;
+    offsetX = (renderW - vRect.width) / 2;
+    offsetY = 0;
+  } else {
+    renderW = vRect.width;
+    renderH = vRect.width / videoRatio;
+    offsetX = 0;
+    offsetY = (renderH - vRect.height) / 2;
+  }
+
+  const rgbs = [];
+  for (let i = 0; i < 9; i++) {
+    const cRect = cells[i].getBoundingClientRect();
+    const sx = (cRect.left - vRect.left) + cRect.width / 2;
+    const sy = (cRect.top - vRect.top) + cRect.height / 2;
+    const cx = Math.floor(((sx + offsetX) / renderW) * video.videoWidth);
+    const cy = Math.floor(((sy + offsetY) / renderH) * video.videoHeight);
+
+    const x0 = Math.max(0, Math.min(video.videoWidth - 11, cx - 5));
+    const y0 = Math.max(0, Math.min(video.videoHeight - 11, cy - 5));
+    const data = ctx.getImageData(x0, y0, 11, 11).data;
+    let r = 0, g = 0, b = 0, cnt = 0;
+    for (let p = 0; p < data.length; p += 4) {
+      r += data[p]; g += data[p + 1]; b += data[p + 2]; cnt++;
+    }
+    rgbs.push([r / cnt, g / cnt, b / cnt]);
+  }
+  return rgbs;
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    video.onloadedmetadata = () => {
+      updateUI();
+      requestAnimationFrame(liveLoop);
+    };
+  } catch (err) {
+    stepTitle.textContent = '카메라를 열 수 없습니다';
+    stepSub.textContent = 'HTTPS 주소에서 카메라 권한을 허용해주세요.';
+  }
+}
+
+function liveLoop() {
+  if (mode === 'SCAN' && video.readyState >= 2) {
+    const rgbs = sampleCurrentGrid();
+    if (rgbs) {
+      const refs = getCenterRefLabs();
+      rgbs.forEach((rgb, i) => {
+        const code = (i === 4) ? FACES[faceIdx].key : classifyRGB(rgb, refs);
+        cells[i].querySelector('.cell-dot').style.background = FACE_MAP[code].hex;
+      });
+    }
+  }
+  requestAnimationFrame(liveLoop);
+}
+
+function captureFace() {
+  const rgbs = sampleCurrentGrid();
+  if (!rgbs) return;
+  const key = FACES[faceIdx].key;
+  rawSamples[key] = rgbs;
+
+  const refs = getCenterRefLabs();
+  editBuffer = rgbs.map((rgb, i) => (i === 4 ? key : classifyRGB(rgb, refs)));
+  mode = 'EDIT';
+  updateUI();
+}
+
+function renderEditGrid() {
+  editBuffer.forEach((code, i) => {
+    cells[i].classList.add('editable');
+    cells[i].style.borderColor = FACE_MAP[code].hex;
+    cells[i].querySelector('.cell-dot').style.background = FACE_MAP[code].hex;
+  });
+}
+
+function confirmFace() {
+  const key = FACES[faceIdx].key;
+  scannedColors[key] = [...editBuffer];
+  faceIdx++;
+
+  if (faceIdx < 6) {
+    mode = 'SCAN';
+    updateUI();
+  } else {
+    solveCube(false);
+  }
+}
+
+function recalibrateAndSolve() {
+  const refs = getCenterRefLabs();
+  for (const f of FACES) {
+    scannedColors[f.key] = rawSamples[f.key].map((rgb, i) => (i === 4 ? f.key : classifyRGB(rgb, refs)));
+  }
+  solveCube(true);
+}
+
+function solveCube(isRecalibrated) {
+  if (typeof Cube === 'undefined') {
+    alert('해법 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인해주세요.');
+    resetAll();
+    return;
+  }
+  if (!solverReady) {
+    stepTitle.textContent = '해법 계산 준비 중...';
+    setTimeout(() => solveCube(isRecalibrated), 250);
+    return;
+  }
+
+  const stateStr = FACE_KEYS.map(k => scannedColors[k].join('')).join('');
+  try {
+    const cube = Cube.fromString(stateStr);
+    const sol = cube.solve().trim();
+    solutionMoves = sol ? sol.split(/\s+/) : [];
+    moveIdx = 0;
+    mode = 'SOLVE';
+    updateUI();
+  } catch (e) {
+    if (!isRecalibrated) {
+      recalibrateAndSolve();
+      return;
+    }
+    alert('색상이 잘못 인식된 칸이 있습니다.\n조명이 고른 곳에서 다시 스캔하거나 틀린 칸을 터치해 수정해주세요.');
+    resetAll();
+  }
+}
+
+function resetAll() {
+  mode = 'SCAN';
+  faceIdx = 0;
+  rawSamples = {};
+  scannedColors = {};
+  solutionMoves = [];
+  moveIdx = 0;
+  updateUI();
+}
+
+const MOVE_DESC = {
+  "R": "오른쪽 줄 위로 90°", "R'": "오른쪽 줄 아래로 90°", "R2": "오른쪽 줄 180° (두 번)",
+  "L": "왼쪽 줄 아래로 90°", "L'": "왼쪽 줄 위로 90°", "L2": "왼쪽 줄 180° (두 번)",
+  "U": "윗줄 왼쪽으로 90°", "U'": "윗줄 오른쪽으로 90°", "U2": "윗줄 180° (두 번)",
+  "D": "아랫줄 오른쪽으로 90°", "D'": "아랫줄 왼쪽으로 90°", "D2": "아랫줄 180° (두 번)",
+  "F": "앞면 시계방향 90°", "F'": "앞면 반시계방향 90°", "F2": "앞면 180° (두 번)",
+  "B": "뒷면 왼쪽(시계) 90°", "B'": "뒷면 오른쪽(반시계) 90°", "B2": "뒷면 180° (두 번)"
+};
+
+function drawArrow(move) {
+  const isDouble = move.endsWith('2');
+  const color = isDouble ? '#ff9100' : '#00e676';
+  let path = '';
+
+  const defs = `<defs><marker id="ah" markerWidth="6" markerHeight="6" refX="4" refY="3" orient="auto">
+    <path d="M0,0 L6,3 L0,6 Z" fill="${color}" /></marker></defs>`;
+
+  if (move === 'R' || move === 'R2') path = `<line x1="230" y1="250" x2="230" y2="55" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "R'") path = `<line x1="230" y1="50" x2="230" y2="245" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === 'L' || move === 'L2') path = `<line x1="70" y1="50" x2="70" y2="245" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "L'") path = `<line x1="70" y1="250" x2="70" y2="55" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === 'U' || move === 'U2') path = `<line x1="250" y1="70" x2="55" y2="70" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "U'") path = `<line x1="50" y1="70" x2="245" y2="70" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === 'D' || move === 'D2') path = `<line x1="50" y1="230" x2="245" y2="230" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "D'") path = `<line x1="250" y1="230" x2="55" y2="230" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === 'F' || move === 'F2') path = `<path d="M 85 85 A 95 95 0 1 1 215 215" fill="none" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "F'") path = `<path d="M 215 85 A 95 95 0 1 0 85 215" fill="none" stroke="${color}" stroke-width="15" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === 'B' || move === 'B2') path = `<path d="M 245 55 A 130 130 0 0 0 55 55" fill="none" stroke="${color}" stroke-width="15" stroke-dasharray="18 10" stroke-linecap="round" marker-end="url(#ah)"/>`;
+  else if (move === "B'") path = `<path d="M 55 55 A 130 130 0 0 1 245 55" fill="none" stroke="${color}" stroke-width="15" stroke-dasharray="18 10" stroke-linecap="round" marker-end="url(#ah)"/>`;
+
+  const badge = isDouble ? `<text x="150" y="168" text-anchor="middle" fill="#ff9100" font-size="48" font-weight="900">×2</text>` : '';
+  arrowSvg.innerHTML = `${defs}<g class="arrow-glow">${path}${badge}</g>`;
+}
+
+function updateUI() {
+  Array.from(dotsEl.children).forEach((d, idx) => {
+    d.className = 'p-dot' + (idx < faceIdx ? ' done' : (idx === faceIdx && mode !== 'SOLVE' ? ' active' : ''));
+  });
+
+  if (mode === 'SCAN') {
+    arrowSvg.style.display = 'none';
+    const f = FACES[faceIdx];
+    stepTitle.textContent = `[${faceIdx + 1}/6] ${f.name}`;
+    stepSub.textContent = f.guide;
+    cells.forEach((c, i) => {
+      c.classList.remove('editable');
+      c.style.borderColor = (i === 4) ? f.hex : 'rgba(255,255,255,0.68)';
+      c.querySelector('.cell-dot').style.display = 'block';
+    });
+    controls.innerHTML = `
+      ${faceIdx > 0 ? '<button class="btn-dark" onclick="resetAll()">처음부터</button>' : ''}
+      <button class="btn-primary" onclick="captureFace()">이 면 스캔</button>
+    `;
+  } else if (mode === 'EDIT') {
+    arrowSvg.style.display = 'none';
+    stepTitle.textContent = '틀린 칸을 터치해 수정하세요';
+    stepSub.textContent = '색상이 맞으면 [확정 및 다음]을 누르세요';
+    renderEditGrid();
+    controls.innerHTML = `
+      <button class="btn-dark" onclick="mode='SCAN'; updateUI();">다시 찍기</button>
+      <button class="btn-success" onclick="confirmFace()">확정 및 다음</button>
+    `;
+  } else if (mode === 'SOLVE') {
+    cells.forEach(c => {
+      c.classList.remove('editable');
+      c.style.borderColor = 'rgba(255,255,255,0.22)';
+      c.querySelector('.cell-dot').style.display = 'none';
+    });
+
+    if (solutionMoves.length === 0) {
+      arrowSvg.style.display = 'none';
+      stepTitle.textContent = '이미 맞춰진 큐브입니다!';
+      stepSub.textContent = '';
+      controls.innerHTML = '<button class="btn-primary" onclick="resetAll()">새 큐브 스캔</button>';
+      return;
+    }
+
+    const mv = solutionMoves[moveIdx];
+    arrowSvg.style.display = 'block';
+    drawArrow(mv);
+    stepTitle.textContent = `${moveIdx + 1} / ${solutionMoves.length} 단계 : ${mv}`;
+    stepSub.textContent = `${MOVE_DESC[mv]} (초록 면을 정면으로)`;
+
+    controls.innerHTML = `
+      <button class="btn-dark" onclick="if(moveIdx>0){moveIdx--;updateUI();}" ${moveIdx === 0 ? 'disabled' : ''}>이전</button>
+      ${moveIdx < solutionMoves.length - 1
+        ? '<button class="btn-success" onclick="moveIdx++;updateUI();">다음 동작</button>'
+        : '<button class="btn-warn" onclick="resetAll()">완료! 새로 하기</button>'}
+    `;
+  }
+}
+
+startCamera();
+</script>
+</body>
+</html>
